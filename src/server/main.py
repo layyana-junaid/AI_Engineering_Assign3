@@ -41,6 +41,11 @@ E5_DOCUMENT_PREFIX = "passage: "
 
 # Connected on the first search rather than at import time.
 _collection = None
+_chunk_collection = None
+
+# [ASSIGNMENT - Part A improvement] "chunk" (default) searches section-level
+# chunks with metadata; "file" restores the original one-vector-per-file search.
+SEARCH_MODE = os.environ.get("RAG_SEARCH_MODE", "chunk").lower()
 
 
 def get_collection():
@@ -54,6 +59,24 @@ def get_collection():
         )
         debug_log(f"connected to ChromaDB at {CONFIG['chroma_path']}")
     return _collection
+
+
+def get_search_collection():
+    """The collection search() queries: chunks if built and enabled, else files."""
+    global _chunk_collection
+    if SEARCH_MODE == "file":
+        return get_collection()
+    if _chunk_collection is None:
+        client = chromadb.PersistentClient(path=str(CONFIG["chroma_path"]))
+        try:
+            _chunk_collection = client.get_collection(
+                "documents_chunks",
+                embedding_function=EMBEDDING_FUNCTION,
+            )
+        except Exception:
+            debug_log("no chunk collection found, falling back to whole files")
+            return get_collection()
+    return _chunk_collection
 
 
 @mcp.tool()
@@ -76,11 +99,16 @@ def search(query: str, top_k: int = 5) -> str:
     # is written for the model that will read it.
     debug_log(f"search() called with query='{query}', top_k={top_k}")
 
+    # Validate here too: the arguments come from an LLM.
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+    top_k = max(1, min(int(top_k), 10))
+
     print("embedding the query...", file=sys.stderr)
-    collection = get_collection()
+    collection = get_search_collection()
     results = collection.query(
         query_texts=[f"{E5_QUERY_PREFIX}{query}"],
-        n_results=top_k,
+        n_results=min(top_k, collection.count()),
     )
 
     # ChromaDB nests one list per query around one list per result. Only one
@@ -104,9 +132,11 @@ def search(query: str, top_k: int = 5) -> str:
     output_lines = []
     for i, (doc, meta, dist) in enumerate(zip(documents, metadatas, distances)):
         source = meta.get("source", "unknown")
+        section = meta.get("section")
+        where = f"{source} > {section}" if section else source
         # Smaller distance means closer. ChromaDB defaults to cosine distance.
-        output_lines.append(f"[{i+1}] source: {source} (distance: {dist:.2f})")
-        output_lines.append(doc)
+        output_lines.append(f"[{i+1}] source: {where} (distance: {dist:.2f})")
+        output_lines.append(doc.removeprefix(E5_DOCUMENT_PREFIX))
         output_lines.append("")
 
     if not output_lines:

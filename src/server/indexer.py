@@ -100,8 +100,83 @@ def index_documents(
     for f in files:
         print(f"  {f['filename']}: {len(f['content'])} chars")
 
+    # 4. [ASSIGNMENT - Part A improvement] A second collection holding one
+    #    vector per *section* instead of one per file, with metadata.
+    print("\n[4] Indexing section-level chunks (improved retrieval)")
+    chunks = [c for f in files for c in chunk_document(f["filename"], f["content"])]
+    chunk_name = f"{collection_name}{CHUNKED_SUFFIX}"
+    if chunk_name in existing:
+        client.delete_collection(chunk_name)
+    chunk_collection = client.create_collection(
+        name=chunk_name,
+        embedding_function=EMBEDDING_FUNCTION,
+    )
+    chunk_collection.add(
+        ids=[c["id"] for c in chunks],
+        documents=[f'{E5_DOCUMENT_PREFIX}{c["text"]}' for c in chunks],
+        metadatas=[c["metadata"] for c in chunks],
+    )
+    print(f"  -> {len(chunks)} chunks stored in '{chunk_name}'")
+
     print(f"\n=== Done: {len(files)} documents indexed ===")
     return len(files)
+
+
+# =============================================================================
+# [ASSIGNMENT - Part A improvement] Section-level chunking with metadata
+# =============================================================================
+
+CHUNKED_SUFFIX = "_chunks"
+
+
+def _is_heading(block: str) -> bool:
+    """A heading in these files is a short single line written in capitals."""
+    return (
+        "\n" not in block
+        and len(block) <= 60
+        and any(ch.isalpha() for ch in block)
+        and block.upper() == block
+    )
+
+
+def chunk_document(filename: str, content: str) -> list[dict]:
+    """
+    Split one café file into sections, one chunk per ALL-CAPS heading.
+
+    Each chunk keeps the file title and its heading in the text, so a short
+    section still carries enough context to be embedded meaningfully, and
+    records its source / section / position as metadata.
+    """
+    import re
+
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", content) if b.strip()]
+    title = ""
+    if blocks and blocks[0].startswith("The Wandering Kettle"):
+        title = blocks.pop(0)
+
+    sections: list[dict] = []
+    for block in blocks:
+        if _is_heading(block) or not sections:
+            heading = block if _is_heading(block) else "INTRODUCTION"
+            sections.append({"heading": heading, "body": []})
+            if _is_heading(block):
+                continue
+        sections[-1]["body"].append(block)
+
+    chunks = []
+    for i, section in enumerate(sections):
+        body = "\n\n".join(section["body"])
+        chunks.append({
+            "id": f"{filename}#{i}",
+            "text": f"{title}\n{section['heading']}\n\n{body}".strip(),
+            "metadata": {
+                "source": filename,
+                "section": section["heading"],
+                "chunk_index": i,
+                "topic": filename.removesuffix(".txt"),
+            },
+        })
+    return chunks
 
 
 def main() -> None:
